@@ -1,0 +1,23 @@
+[package]
+name = "keyforge"
+version = "0.1.0"
+edition = "2021"
+description = "A small Windows hotkey manager with an editable macro dialog"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "accesskit", "clipboard", "links"] }
+global-hotkey = "0.11.0"
+tray-icon = "0.28.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "7"
+raw-window-handle = "0.6"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls_Dialogs", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_Environment", "Win32_Security", "Win32_System_Com", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_Media_Multimedia", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_Devices_DeviceAndDriverInstallation"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
