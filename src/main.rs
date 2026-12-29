@@ -533,6 +533,13 @@ enum TimeUnit {
 #[serde(default)]
 struct ExtraFeatures {
     start_in_tray: bool,
+    tray_power_mouse: bool,
+    tray_shutdown_menu: bool,
+    tray_main_background: bool,
+    tray_shutdown_background: bool,
+    tray_image: bool,
+    tray_terminals: bool,
+    tray_backup: bool,
     feature_name: String,
     cursor_mover_enabled: bool,
     #[serde(alias = "cursor_period_minutes")]
@@ -544,6 +551,13 @@ impl Default for ExtraFeatures {
     fn default() -> Self {
         Self {
             start_in_tray: false,
+            tray_power_mouse: false,
+            tray_shutdown_menu: false,
+            tray_main_background: false,
+            tray_shutdown_background: false,
+            tray_image: false,
+            tray_terminals: false,
+            tray_backup: false,
             feature_name: "Power mouse".into(),
             cursor_mover_enabled: false,
             cursor_period: 5,
@@ -1826,6 +1840,9 @@ fn set_cursor_mover(desired: Option<bool>) -> Result<(), String> {
 }
 
 struct App {
+    pending_tray_action: Option<String>,
+    tray_events: std::sync::mpsc::Receiver<tray_icon::menu::MenuId>,
+    tray_event_sender: std::sync::mpsc::Sender<tray_icon::menu::MenuId>,
     startup_hide_pending: bool,
     startup_hide_at: Option<std::time::Instant>,
     main_background: Option<egui::TextureHandle>,
@@ -1892,7 +1909,11 @@ impl App {
                 Some(error),
             ),
         };
+        let (tray_event_sender, tray_events) = std::sync::mpsc::channel();
         let mut a = Self {
+            pending_tray_action: None,
+            tray_events,
+            tray_event_sender,
             startup_hide_pending: config.extra_features.start_in_tray,
             startup_hide_at: None,
             main_background: fs::read(background_path("main"))
@@ -2054,12 +2075,72 @@ impl App {
         Ok(())
     }
 
-    fn tray(&mut self) {
+    fn tray_menu(&self) -> Menu {
         let menu = Menu::new();
         let open = MenuItem::with_id(self.open_id.clone(), "Open app", true, None);
         let quit = MenuItem::with_id(self.quit_id.clone(), "Exit", true, None);
         let _ = menu.append(&open);
+        if self.extra_features.tray_power_mouse {
+            let item = MenuItem::with_id(
+                "power_mouse",
+                format!("Toggle {}", self.extra_features.feature_name),
+                true,
+                None,
+            );
+            let _ = menu.append(&item);
+        }
+        if self.extra_features.tray_shutdown_menu {
+            let item = MenuItem::with_id("shutdown_menu", "Open shutdown menu", true, None);
+            let _ = menu.append(&item);
+        }
+        for (enabled, id, label) in [
+            (
+                self.extra_features.tray_main_background,
+                "main_background",
+                "Choose main background",
+            ),
+            (
+                self.extra_features.tray_shutdown_background,
+                "shutdown_background",
+                "Choose shutdown background",
+            ),
+            (
+                self.extra_features.tray_image,
+                "tray_image",
+                "Choose tray image",
+            ),
+            (
+                self.extra_features.tray_terminals,
+                "terminals",
+                "Terminal profiles",
+            ),
+            (
+                self.extra_features.tray_backup,
+                "backup",
+                "Backup / restore",
+            ),
+        ] {
+            if enabled {
+                let _ = menu.append(&MenuItem::with_id(id, label, true, None));
+            }
+        }
         let _ = menu.append(&quit);
+        #[cfg(windows)]
+        {
+            use tray_icon::menu::ContextMenu;
+            use windows::Win32::UI::WindowsAndMessaging::{SetMenuDefaultItem, HMENU};
+            // The first item is always Open app. Windows renders the default item in bold.
+            let _ = unsafe { SetMenuDefaultItem(HMENU(menu.hpopupmenu() as *mut _), 0, 1) };
+        }
+        menu
+    }
+    fn update_tray_menu(&self) {
+        if let Some(tray) = &self._tray {
+            tray.set_menu(Some(Box::new(self.tray_menu())));
+        }
+    }
+    fn tray(&mut self) {
+        let menu = self.tray_menu();
         let icon = tray_icon_with_status(self.extra_features.cursor_mover_enabled)
             .expect("valid tray icon");
         self._tray = TrayIconBuilder::new()
@@ -2203,6 +2284,22 @@ impl Drop for App {
 }
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        while let Ok(id) = self.tray_events.try_recv() {
+            let result = if id == tray_icon::menu::MenuId::new("power_mouse") {
+                set_cursor_mover(None)
+            } else if id == tray_icon::menu::MenuId::new("shutdown_menu") {
+                open_shutdown_menu()
+            } else {
+                self.show_extra = true;
+                self.extra_draft = self.extra_features.clone();
+                self.pending_tray_action = Some(id.0.clone());
+                continue;
+            };
+            if let Err(error) = result {
+                self.status = error.clone();
+                show_macro_alert(error, 10_000, true);
+            }
+        }
         if let Some(deadline) = self.startup_hide_at {
             if std::time::Instant::now() >= deadline {
                 self.startup_hide_at = None;
@@ -2480,12 +2577,15 @@ impl eframe::App for App {
             let mut open = true;
             egui::Window::new("Extra features")
                 .open(&mut open)
-                .fixed_size([420.0, 365.0])
+                .fixed_size([420.0, 530.0])
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            if ui.button("Main background...").clicked() {
+                            if ui.button("Main background...").clicked()
+                                || self.pending_tray_action.as_deref() == Some("main_background")
+                            {
+                                self.pending_tray_action = None;
                                 match choose_background(ctx, "main") {
                                     Ok(Some(texture)) => self.main_background = Some(texture),
                                     Ok(None) => {}
@@ -2503,7 +2603,11 @@ impl eframe::App for App {
                             }
                         });
                         ui.horizontal(|ui| {
-                            if ui.button("Shutdown background...").clicked() {
+                            if ui.button("Shutdown background...").clicked()
+                                || self.pending_tray_action.as_deref()
+                                    == Some("shutdown_background")
+                            {
+                                self.pending_tray_action = None;
                                 if let Err(error) = choose_background(ctx, "shutdown") {
                                     self.extra_error = error;
                                 }
@@ -2517,6 +2621,71 @@ impl eframe::App for App {
                             }
                         });
                         let mut start_in_tray = self.extra_features.start_in_tray;
+                        let mut tray_shutdown = self.extra_features.tray_shutdown_menu;
+                        ui.label("Show in system tray:");
+                        for (label, field) in [
+                            ("Main background", 0),
+                            ("Shutdown background", 1),
+                            ("Tray image", 2),
+                            ("Terminal profiles", 3),
+                            ("Backup / restore", 4),
+                        ] {
+                            let mut config = self.config();
+                            let value = match field {
+                                0 => &mut config.extra_features.tray_main_background,
+                                1 => &mut config.extra_features.tray_shutdown_background,
+                                2 => &mut config.extra_features.tray_image,
+                                3 => &mut config.extra_features.tray_terminals,
+                                _ => &mut config.extra_features.tray_backup,
+                            };
+                            if ui.checkbox(value, label).changed() {
+                                if let Some(error) = &self.config_error {
+                                    self.extra_error = error.clone();
+                                } else if let Err(error) = save(&config) {
+                                    self.extra_error = error;
+                                } else {
+                                    self.extra_features = config.extra_features;
+                                    self.sync_extra_features();
+                                    self.update_tray_menu();
+                                }
+                            }
+                        }
+                        if ui
+                            .checkbox(&mut tray_shutdown, "Show shutdown menu in tray")
+                            .changed()
+                        {
+                            let mut config = self.config();
+                            config.extra_features.tray_shutdown_menu = tray_shutdown;
+                            if let Some(error) = &self.config_error {
+                                self.extra_error = error.clone();
+                            } else if let Err(error) = save(&config) {
+                                self.extra_error = error;
+                            } else {
+                                self.extra_features.tray_shutdown_menu = tray_shutdown;
+                                self.sync_extra_features();
+                                self.update_tray_menu();
+                            }
+                        }
+                        let mut tray_power = self.extra_features.tray_power_mouse;
+                        if ui
+                            .checkbox(
+                                &mut tray_power,
+                                format!("Show {} in tray", self.extra_features.feature_name),
+                            )
+                            .changed()
+                        {
+                            let mut config = self.config();
+                            config.extra_features.tray_power_mouse = tray_power;
+                            if let Some(error) = &self.config_error {
+                                self.extra_error = error.clone();
+                            } else if let Err(error) = save(&config) {
+                                self.extra_error = error;
+                            } else {
+                                self.extra_features.tray_power_mouse = tray_power;
+                                self.sync_extra_features();
+                                self.update_tray_menu();
+                            }
+                        }
                         if ui
                             .checkbox(&mut start_in_tray, "Start minimized to system tray")
                             .changed()
@@ -2529,6 +2698,7 @@ impl eframe::App for App {
                                 self.extra_error = error;
                             } else {
                                 self.extra_features.start_in_tray = start_in_tray;
+                                self.sync_extra_features();
                                 self.extra_error.clear();
                             }
                         }
@@ -2562,7 +2732,9 @@ impl eframe::App for App {
                         if ui
                             .add_sized([210.0, 26.0], egui::Button::new("Choose tray image"))
                             .clicked()
+                            || self.pending_tray_action.as_deref() == Some("tray_image")
                         {
+                            self.pending_tray_action = None;
                             match select_image() {
                                 Ok(Some(path)) => {
                                     let result = (|| -> Result<(), String> {
@@ -2604,7 +2776,9 @@ impl eframe::App for App {
                         if ui
                             .add_sized([210.0, 26.0], egui::Button::new("Terminal profiles"))
                             .clicked()
+                            || self.pending_tray_action.as_deref() == Some("terminals")
                         {
+                            self.pending_tray_action = None;
                             self.terminal_draft = self.terminals.clone();
                             self.alias_file_draft = self.alias_file.clone();
                             self.terminal_error.clear();
@@ -2613,7 +2787,9 @@ impl eframe::App for App {
                         if ui
                             .add_sized([210.0, 26.0], egui::Button::new("Backup / restore"))
                             .clicked()
+                            || self.pending_tray_action.as_deref() == Some("backup")
                         {
+                            self.pending_tray_action = None;
                             self.show_backup = true;
                         }
                     });
@@ -2671,7 +2847,7 @@ impl eframe::App for App {
                             let mut config = self.config();
                             config.extra_features = self.extra_draft.clone();
                             match save(&config) {
-                                Ok(()) => { self.extra_features = config.extra_features; self.sync_extra_features(); self.show_power_mouse = false; self.status = format!("{} {}", self.extra_features.feature_name, if self.extra_features.cursor_mover_enabled { "enabled" } else { "disabled" }); }
+                                Ok(()) => { self.extra_features = config.extra_features; self.sync_extra_features(); self.update_tray_menu(); self.show_power_mouse = false; self.status = format!("{} {}", self.extra_features.feature_name, if self.extra_features.cursor_mover_enabled { "enabled" } else { "disabled" }); }
                                 Err(error) => self.extra_error = error,
                             }
                         }
@@ -2784,7 +2960,7 @@ impl eframe::App for App {
                         Ok(config)
                     })();
                     match result {
-                        Ok(config) => { self.macros = config.macros; self.terminals = config.terminals; self.alias_file = config.alias_file; self.extra_features = config.extra_features; self.sync_extra_features(); self.editing = false; self.register(); self.backup_message = format!("Restored. {}", self.status); }
+                        Ok(config) => { self.macros = config.macros; self.terminals = config.terminals; self.alias_file = config.alias_file; self.extra_features = config.extra_features; self.sync_extra_features(); self.update_tray_menu(); self.editing = false; self.register(); self.backup_message = format!("Restored. {}", self.status); }
                         Err(e) => self.backup_message = format!("Restore failed: {e}"),
                     }
                 }
@@ -3496,6 +3672,7 @@ fn main() {
                         let exit_requested = app.exit_requested.clone();
                         let open_id = app.open_id.clone();
                         let quit_id = app.quit_id.clone();
+                        let tray_event_sender = app.tray_event_sender.clone();
                         tray_icon::menu::MenuEvent::set_event_handler(Some(std::sync::Arc::new(
                             move |event: tray_icon::menu::MenuEvent| {
                                 if event.id == open_id || event.id == quit_id {
@@ -3506,6 +3683,17 @@ fn main() {
                                     show_window();
                                     menu_context
                                         .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                                    menu_context.request_repaint();
+                                } else {
+                                    if event.id != tray_icon::menu::MenuId::new("power_mouse")
+                                        && event.id != tray_icon::menu::MenuId::new("shutdown_menu")
+                                    {
+                                        show_window();
+                                        menu_context.send_viewport_cmd(
+                                            egui::ViewportCommand::Visible(true),
+                                        );
+                                    }
+                                    let _ = tray_event_sender.send(event.id);
                                     menu_context.request_repaint();
                                 }
                             },
